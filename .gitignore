@@ -1,0 +1,29 @@
+# Build & generated artifacts
+out/
+build/
+**/__pycache__/
+*.pyc
+*.olean
+*.ilean
+*.trace
+*.log
+
+# Generated Lean files & runtime JSON summaries
+lean_equiv/generated/
+lean_equiv/lean_proof_summary.json
+eval_ppa/ppa_eval_summary.json
+eval_ppa/ppa_report.md
+
+# Local private configs / NDA PDK overrides (never commit!)
+*.local.toml
+*.local.lib
+*.db
+*.ddc
+tech/
+results/
+
+# Editors & OS
+.vscode/
+.idea/
+.DS_Store
+*~
