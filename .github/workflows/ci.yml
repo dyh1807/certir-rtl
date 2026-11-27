@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   hygiene-c2ir-lean:
     name: Hygiene, C->IR->SV, Verilator & Lean 4
@@ -13,17 +17,27 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install system toolchain (clang, g++, verilator, yosys, time)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang g++ verilator yosys time curl zstd
 
-      - name: Install Lean 4 (stable, no Mathlib)
+      - name: Cache Lean 4 toolchain (~/.elan)
+        id: cache-elan
+        uses: actions/cache@v6
+        with:
+          path: ~/.elan
+          key: ${{ runner.os }}-elan-v4.36.0
+
+      - name: Install Lean 4 v4.36.0 (no Mathlib)
+        if: steps.cache-elan.outputs.cache-hit != 'true'
         run: |
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:stable
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0
+
+      - name: Expose Lean 4 on PATH
+        run: echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: Gate 1 — Static hygiene & zero-sorry check
         run: make hygiene

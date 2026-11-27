@@ -177,7 +177,10 @@ def run_yosys(sv, top):
         read_cmds + (
             hierarchy,
             "proc",
-            "flatten -noscopeinfo",
+            "flatten",
+            # Strip $scopeinfo cells emitted by newer Yosys (0.42+) while staying
+            # compatible with Ubuntu 24.04 apt Yosys 0.33 (which lacks -noscopeinfo).
+            "delete t:$scopeinfo",
             "opt",
             "techmap",
             "opt",
