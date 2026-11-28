@@ -11,17 +11,37 @@ An `input` uses `attrs.port` and, for an array, `attrs.index`. A `const` uses
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from ir_core.builder import (  # noqa: E402
+    BINARY_WORD_OPS,
+    MACRO_OPS,
+    ONEHOT_OPS,
+    PREFIX_OPS,
+    SELECT_OPS,
+    SHIFT_OPS,
+    SUPPORTED_IR_VERSIONS,
+    VARIANTS as ALL_VARIANTS,
+    analyze_realizability,
+    port_words,
+    validate_ir,
+)
+
 DEFAULT_IR = ROOT / "out" / "ir"
 SIZES = (8, 16, 32, 64)
 MODULES = ("iq_priority_select", "rename_freelist_prefix")
 VARIANTS = {"naive": "naive_linear", "opt": "opt_tree"}
-CLANG = "/usr/bin/clang"
+CLANG = os.environ.get("CLANG") or shutil.which("clang") or "/usr/bin/clang"
 
 # These patterns describe ASTs, not source text. For example, D is a typed
 # declaration, F is a for with all three clauses, I is an if, B is break,
@@ -401,144 +421,18 @@ def lower_freelist(variant, n, locations):
     return ir.finish(output_map)
 
 
-SELECT_OPS = {"priority_chain", "balanced_select_tree"}
-PREFIX_OPS = {"prefix_sum_chain", "prefix_sum_tree"}
-MACRO_OPS = SELECT_OPS | PREFIX_OPS | {"popcount_tree"}
-BINARY_WORD_OPS = {"bit_and", "bit_or", "bit_xor", "add", "sub"}
-
-
 def require(condition, message):
     if not condition:
         raise ValueError(message)
 
 
 def validate(ir):
-    """Check the straight-line, stateless portion of v0.1 used by the kernels."""
-    require(ir["ir_version"] == "0.1", "unsupported IR version")
-    require(ir["variant"] in VARIANTS.values(), "unsupported IR variant")
-    require(not ir["state_regs"] and not ir["sram_ports"], "kernel IR must be stateless")
-    for name, value in ir["params"].items():
-        require(type(value) is int and value > 0, f"invalid parameter {name}")
-
-    ports = {}
-    for item in ir["inputs"] + ir["outputs"]:
-        name = item["name"]
-        require(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name), f"invalid port {name}")
-        require(name not in ports, f"duplicate port {name}")
-        require(type(item["width"]) is int and item["width"] > 0, f"bad width for {name}")
-        if "array_len" in item:
-            length = item["array_len"]
-            require(type(length) is int and length > 0, f"unbounded array {name}")
-        ports[name] = item
-
-    input_ports = {p["name"]: p for p in ir["inputs"]}
-    widths = {}
-    for node in ir["nodes"]:
-        node_id, op, width = node["id"], node["op"], node["width"]
-        require(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", node_id), f"invalid node id {node_id}")
-        require(node_id not in widths and node_id not in ports, f"duplicate name {node_id}")
-        require(type(width) is int and width > 0, f"invalid width at {node_id}")
-        require(all(dep in widths for dep in node["inputs"]),
-                f"{node_id} has an unknown, cyclic, or out-of-order dependency")
-        args = [widths[dep] for dep in node["inputs"]]
-        attrs = node["attrs"]
-        context = f"invalid operands or type for {node_id} ({op})"
-        if op == "const":
-            value = attrs["value"]
-            require(not args and type(value) is int and 0 <= value < 1 << width, context)
-        elif op == "input":
-            source = input_ports.get(attrs["port"])
-            require(source is not None and not args and source["width"] == width, context)
-            if "array_len" in source:
-                index = attrs.get("index")
-                require(type(index) is int and 0 <= index < source["array_len"], context)
-            else:
-                require("index" not in attrs, context)
-        elif op in BINARY_WORD_OPS:
-            require(args == [width, width], context)
-        elif op == "bit_not":
-            require(args == [width], context)
-        elif op in {"lt", "eq"}:
-            require(width == 1 and len(args) == 2 and args[0] == args[1], context)
-        elif op == "mux":
-            require(args == [1, width, width], context)
-        elif op in MACRO_OPS:
-            entries = attrs["entries"]
-            require(type(entries) is int and entries > 1 and entries & (entries - 1) == 0,
-                    context)
-            require(len(args) == entries and all(arg == 1 for arg in args), context)
-            if op in SELECT_OPS:
-                result = attrs["result"]
-                require(result in {"valid", "index"}, context)
-                require(width == (1 if result == "valid" else entries.bit_length() - 1),
-                        context)
-            else:
-                require(width == entries.bit_length(), context)
-                if op in PREFIX_OPS:
-                    index = attrs["index"]
-                    require(type(index) is int and 0 <= index < entries, context)
-        else:
-            raise ValueError(f"unsupported IR operation {op}")
-        widths[node_id] = width
-
-    outputs = dict(port_words(ir["outputs"]))
-    require(set(outputs) == set(ir["output_map"]), "output_map must drive each output word once")
-    for name, width in outputs.items():
-        node_id = ir["output_map"][name]
-        require(widths.get(node_id) == width, f"invalid driver for {name}")
+    """Check the straight-line, stateless Hardware IR (v0.1 and v0.2)."""
+    validate_ir(ir, allow_stateful=False)
 
 
 def realizability(ir):
-    validate(ir)
-    diagnostics = []
-    for node in ir["nodes"]:
-        op, attrs = node["op"], node["attrs"]
-        if op not in MACRO_OPS:
-            continue
-        n = attrs["entries"]
-        log_n = math.log2(n)
-        # Report one path per shared network. Prefix nodes denote taps of
-        # the same network, and the last tap covers its maximum depth.
-        if op in SELECT_OPS and attrs["result"] != "index":
-            continue
-        if op in PREFIX_OPS and attrs["index"] != n - 1:
-            continue
-
-        rewrite = None
-        if op == "priority_chain":
-            category, depth = "SERIAL_PRIORITY_CHAIN", 2.5 * n + 6
-            rewrite = "balanced_select_tree"
-        elif op == "balanced_select_tree":
-            category, depth = "PARALLEL_PRIORITY_TREE", 4.5 * log_n + 6
-        elif op == "prefix_sum_chain":
-            category, depth = "SERIAL_PREFIX_CHAIN", 3.2 * n + 10
-            rewrite = "prefix_sum_tree and popcount_tree"
-        elif op == "prefix_sum_tree":
-            category, depth = "PARALLEL_PREFIX_TREE", 6.5 * log_n + 12
-        else:
-            category, depth = "PARALLEL_POPCOUNT_TREE", 3.2 * log_n + 6
-
-        delay = depth * 0.014
-        warning = rewrite is not None and delay > 0.50
-        message = f"{n}-entry {op} estimates {delay:.3f} ns at 14 ps/FO4"
-        if warning:
-            message += f" and exceeds the 0.50 ns target. Rewrite to {rewrite}."
-        else:
-            message += "."
-        diagnostics.append({
-            "severity": "warning" if warning else "info",
-            "node_id": node["id"],
-            "class": category,
-            "depth_est_fo4": round(depth, 6),
-            "delay_est_ns": round(delay, 6),
-            "message": message,
-        })
-    return {
-        "bounded_arrays": True,
-        "comb_loop_free": True,
-        "port_conflict_free": True,
-        "diagnostics": diagnostics,
-    }
+    return analyze_realizability(ir, allow_stateful=False)
 
 
 def write_json(path, data):

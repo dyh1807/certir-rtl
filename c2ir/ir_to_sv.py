@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""Emit packed-port SystemVerilog for v0.1 kernels and their trace wrapper."""
+"""Emit packed-port SystemVerilog for v0.1/v0.2 Hardware IR and trace wrappers."""
 
 import argparse
 import json
 from pathlib import Path
 
 from parse_c_to_ir import (
-    DEFAULT_IR, MODULES, PREFIX_OPS, ROOT, SELECT_OPS, SIZES, VARIANTS, require, validate,
+    ALL_VARIANTS, DEFAULT_IR, MODULES, ONEHOT_OPS, PREFIX_OPS, ROOT, SELECT_OPS,
+    SHIFT_OPS, SIZES, VARIANTS, require, validate,
 )
 from rewrite_ir import structural_ir
 
 DEFAULT_SV = ROOT / "out" / "sv"
 OPERATORS = {
     "bit_and": "&", "bit_or": "|", "bit_xor": "^", "add": "+", "sub": "-",
-    "lt": "<", "eq": "==",
+    "lt": "<", "eq": "==", "shl": "<<", "shr": ">>",
 }
 
 
@@ -56,14 +57,20 @@ class Emitter:
         self.nets.append(f"    {attribute}wire {vector(width)}{name} = {expression};")
         return name
 
-    def intermediate(self, name, width, expression):
+    def _fresh_wire(self, name, width, expression, *, keep):
         unique = name
         suffix = 0
         while unique in self.used_names:
             suffix += 1
             unique = f"{name}_{suffix}"
         self.used_names.add(unique)
-        return self.wire(unique, width, expression, keep=True)
+        return self.wire(unique, width, expression, keep=keep)
+
+    def intermediate(self, name, width, expression):
+        return self._fresh_wire(name, width, expression, keep=True)
+
+    def temp_wire(self, name, width, expression):
+        return self._fresh_wire(name, width, expression, keep=False)
 
     def priority_chain(self, name, bits, idx_width):
         valid = "1'b0"
@@ -132,6 +139,110 @@ class Emitter:
         require(word_width == width, "popcount result width does not match its tree")
         return level[0]
 
+    def find_first4_tree(self, name, bits, idx_width):
+        """Pure-boolean balanced binary-merge Top4 tree (0 arithmetic adders).
+
+        Exact hardware lowering of ContractRefinement.lean::evalTree (buildTree 0 mask):
+          - Level 1 (pairs): max 2 hits -> (v0, v1, i0, i1=const)
+          - Level 2 (quads): max 4 hits -> (v0..v3, i0..i3)
+          - Level >= 3: thermometer-encoded boolean merge4(l, r)
+        """
+        n = len(bits)
+        require(n >= 4 and (n & (n - 1)) == 0, "find_first4_tree requires power-of-two N >= 4")
+
+        # Level 1: merge pairs of leaves (each pair has at most 2 set bits).
+        level1 = []
+        for j in range(0, n, 2):
+            a, b = bits[j], bits[j + 1]
+            base = f"{name}_ff4_l1_{j // 2}"
+            v0 = self.temp_wire(f"{base}_v0", 1, f"{a} | {b}")
+            v1 = self.temp_wire(f"{base}_v1", 1, f"{a} & {b}")
+            i0 = self.temp_wire(f"{base}_i0", idx_width,
+                                f"{a} ? {literal(idx_width, j)} : {literal(idx_width, j + 1)}")
+            i1 = literal(idx_width, j + 1)
+            level1.append((v0, v1, i0, i1))
+
+        # Level 2: merge pairs of level-1 nodes (each quad has at most 4 set bits).
+        level = []
+        for j in range(0, len(level1), 2):
+            lv0, lv1, li0, li1 = level1[j]
+            rv0, rv1, ri0, ri1 = level1[j + 1]
+            base = f"{name}_ff4_l2_{j // 2}"
+            v0 = self.temp_wire(f"{base}_v0", 1, f"{lv0} | {rv0}")
+            v1 = self.temp_wire(f"{base}_v1", 1, f"{lv1} | ({lv0} & {rv0}) | {rv1}")
+            v2 = self.temp_wire(f"{base}_v2", 1, f"({lv1} & {rv0}) | ({lv0} & {rv1})")
+            v3 = self.temp_wire(f"{base}_v3", 1, f"{lv1} & {rv1}")
+            i0 = self.temp_wire(f"{base}_i0", idx_width, f"{lv0} ? {li0} : {ri0}")
+            i1 = self.temp_wire(f"{base}_i1", idx_width,
+                                f"{lv1} ? {li1} : ({lv0} ? {ri0} : {ri1})")
+            i2 = self.temp_wire(f"{base}_i2", idx_width, f"{lv1} ? {ri0} : {ri1}")
+            i3 = ri1
+            level.append(((v0, v1, v2, v3), (i0, i1, i2, i3)))
+
+        # Levels >= 3: general 4-slot thermometer merge4(l, r).
+        stage = 3
+        while len(level) > 1:
+            parents = []
+            for j in range(0, len(level), 2):
+                (lv0, lv1, lv2, lv3), (li0, li1, li2, li3) = level[j]
+                (rv0, rv1, rv2, rv3), (ri0, ri1, ri2, ri3) = level[j + 1]
+                base = f"{name}_ff4_l{stage}_{j // 2}"
+                v0 = self.temp_wire(f"{base}_v0", 1, f"{lv0} | {rv0}")
+                v1 = self.temp_wire(f"{base}_v1", 1, f"{lv1} | ({lv0} & {rv0}) | {rv1}")
+                v2 = self.temp_wire(
+                    f"{base}_v2", 1,
+                    f"{lv2} | ({lv1} & {rv0}) | ({lv0} & {rv1}) | {rv2}",
+                )
+                v3 = self.temp_wire(
+                    f"{base}_v3", 1,
+                    f"{lv3} | ({lv2} & {rv0}) | ({lv1} & {rv1}) | ({lv0} & {rv2}) | {rv3}",
+                )
+                i0 = self.temp_wire(f"{base}_i0", idx_width, f"{lv0} ? {li0} : {ri0}")
+                i1 = self.temp_wire(
+                    f"{base}_i1", idx_width,
+                    f"{lv1} ? {li1} : ({lv0} ? {ri0} : {ri1})",
+                )
+                i2 = self.temp_wire(
+                    f"{base}_i2", idx_width,
+                    f"{lv2} ? {li2} : ({lv1} ? {ri0} : ({lv0} ? {ri1} : {ri2}))",
+                )
+                i3 = self.temp_wire(
+                    f"{base}_i3", idx_width,
+                    f"{lv3} ? {li3} : ({lv2} ? {ri0} : ({lv1} ? {ri1} : ({lv0} ? {ri2} : {ri3})))",
+                )
+                parents.append(((v0, v1, v2, v3), (i0, i1, i2, i3)))
+            level = parents
+            stage += 1
+
+        valids, indices = level[0]
+        return {"valid": list(valids), "index": list(indices)}
+
+    def onehot_select(self, name, flags, data, width, *, tree):
+        if not tree:
+            acc = literal(width, 0)
+            for i in reversed(range(len(flags))):
+                acc = self.intermediate(
+                    f"{name}_oh_chain_{i}", width, f"{flags[i]} ? {data[i]} : {acc}",
+                )
+            return acc
+        masked = [
+            self.temp_wire(f"{name}_oh_m_{i}", width, f"{{{width}{{{flags[i]}}}}} & {data[i]}")
+            for i in range(len(flags))
+        ]
+        stage = 0
+        while len(masked) > 1:
+            nxt = []
+            for i in range(0, len(masked), 2):
+                if i + 1 < len(masked):
+                    nxt.append(self.temp_wire(
+                        f"{name}_oh_l{stage}_{i // 2}", width, f"{masked[i]} | {masked[i + 1]}",
+                    ))
+                else:
+                    nxt.append(masked[i])
+            masked = nxt
+            stage += 1
+        return masked[0]
+
     def expression(self, node):
         op, args, attrs = node["op"], node["inputs"], node["attrs"]
         name, width = node["id"], node["width"]
@@ -145,6 +256,23 @@ class Emitter:
             return f"~{args[0]}"
         if op == "mux":
             return f"{args[0]} ? {args[1]} : {args[2]}"
+        if op == "struct_rmw":
+            struct_w = attrs.get("struct_width", width)
+            field_w = attrs["field_width"]
+            off = attrs.get("field_offset", 0)
+            hi = off + field_w
+            parts = []
+            if hi < struct_w:
+                parts.append(f"{args[0]}[{struct_w - 1}:{hi}]")
+            parts.append(args[1])
+            if off > 0:
+                parts.append(f"{args[0]}[{off - 1}:0]")
+            return "{" + ", ".join(parts) + "}"
+        if op in ONEHOT_OPS:
+            entries = attrs["entries"]
+            return self.onehot_select(
+                name, args[:entries], args[entries:], width, tree=(op == "onehot_select_tree"),
+            )
         if op in SELECT_OPS:
             key = (op, tuple(args))
             if key not in self.macros:
@@ -156,6 +284,11 @@ class Emitter:
             if key not in self.macros:
                 self.macros[key] = self.prefix(name, args, width, op == "prefix_sum_chain")
             return self.macros[key][attrs["index"]]
+        if op == "find_first4_tree":
+            key = ("find_first4_tree", tuple(args))
+            if key not in self.macros:
+                self.macros[key] = self.find_first4_tree(name, args, len(args).bit_length() - 1)
+            return self.macros[key][attrs["result"]][attrs["slot"]]
         if op == "popcount_tree":
             return self.popcount(name, args, width)
         raise ValueError(f"unsupported IR operation {op}")
@@ -169,19 +302,26 @@ class Emitter:
             self.wire(node["id"], node["width"], self.expression(node))
 
         assignments = []
+        output_map = self.ir["output_map"]
         for item in outputs:
             if "array_len" in item:
-                for i in range(item["array_len"]):
-                    key = f"{item['name']}[{i}]"
-                    assignments.append(
-                        f"    assign {port_ref(item, i)} = {self.ir['output_map'][key]};"
-                    )
+                if item["name"] in output_map and isinstance(output_map[item["name"]], list):
+                    drivers = output_map[item["name"]]
+                    for i, drv in enumerate(drivers):
+                        assignments.append(f"    assign {port_ref(item, i)} = {drv};")
+                else:
+                    for i in range(item["array_len"]):
+                        key = f"{item['name']}[{i}]"
+                        assignments.append(
+                            f"    assign {port_ref(item, i)} = {output_map[key]};"
+                        )
             else:
                 key = item["name"]
-                assignments.append(f"    assign {key} = {self.ir['output_map'][key]};")
+                assignments.append(f"    assign {key} = {output_map[key]};")
 
+        ir_ver = self.ir["ir_version"]
         return (
-            "// Generated from v0.1 Hardware IR.\n"
+            f"// Generated from v{ir_ver} Hardware IR.\n"
             f"module {self.module_name} (\n    " + ",\n    ".join(declarations)
             + "\n);\n" + "\n".join(self.nets) + "\n\n"
             + "\n".join(assignments) + "\nendmodule\n"
@@ -258,7 +398,7 @@ def read_kernel(path, module, n, variant):
     ir = json.loads(path.read_text(encoding="utf-8"))
     validate(ir)
     require(ir["module"] == module and ir["params"]["N"] == n and
-            ir["variant"] == VARIANTS[variant], f"unexpected kernel identity in {path}")
+            ir["variant"] == ALL_VARIANTS[variant], f"unexpected kernel identity in {path}")
     return ir
 
 
@@ -266,7 +406,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ir-dir", type=Path, default=DEFAULT_IR)
     parser.add_argument("--sv-dir", type=Path, default=DEFAULT_SV)
+    parser.add_argument("--ir", type=Path, help="emit a single IR JSON file")
+    parser.add_argument("--sv", type=Path, help="output SV path when using --ir")
+    parser.add_argument("--top", help="module name override when using --ir")
     args = parser.parse_args()
+
+    if args.ir is not None:
+        ir = json.loads(args.ir.read_text(encoding="utf-8"))
+        validate(ir)
+        top = args.top or args.ir.name.removesuffix(".ir.json")
+        out_path = args.sv or (args.sv_dir / f"{top}.sv")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(Emitter(ir, top).emit(), encoding="utf-8")
+        return
+
     args.sv_dir.mkdir(parents=True, exist_ok=True)
 
     for n in SIZES:
@@ -285,9 +438,26 @@ def main():
                 (args.sv_dir / f"{stem}.sv").write_text(
                     Emitter(ir, stem).emit(), encoding="utf-8",
                 )
+            ff4_path = args.ir_dir / f"{base}_ff4.ir.json"
+            if ff4_path.is_file():
+                ff4_stem = f"{base}_ff4"
+                ff4_ir = read_kernel(ff4_path, module, n, "ff4")
+                (args.sv_dir / f"{ff4_stem}.sv").write_text(
+                    Emitter(ff4_ir, ff4_stem).emit(), encoding="utf-8",
+                )
         for variant in VARIANTS:
             path = args.sv_dir / f"ooo_mini_ctrl_N{n}_{variant}.sv"
             path.write_text(emit_wrapper(n, variant), encoding="utf-8")
+
+        # Also emit standalone Python Core IR freelist_alloc4 examples if present.
+        for suffix in ("naive", "opt", "ff4"):
+            ex_stem = f"freelist_alloc4_N{n}_{suffix}"
+            ex_path = args.ir_dir / f"{ex_stem}.ir.json"
+            if ex_path.is_file():
+                ex_ir = read_kernel(ex_path, "freelist_alloc4", n, suffix)
+                (args.sv_dir / f"{ex_stem}.sv").write_text(
+                    Emitter(ex_ir, ex_stem).emit(), encoding="utf-8",
+                )
 
 
 if __name__ == "__main__":

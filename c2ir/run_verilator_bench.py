@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from parse_c_to_ir import MODULES, ROOT, SIZES, VARIANTS, write_json
+from parse_c_to_ir import CLANG, MODULES, ROOT, SIZES, VARIANTS, write_json
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BENCH_SIZES = (16, 32, 64)
@@ -255,7 +255,7 @@ def main():
         summary["tools"] = {
             "g++": run(["g++", "--version"]).splitlines()[0],
             "verilator": run(["verilator", "--version"]),
-            "clang": run(["/usr/bin/clang", "--version"]).splitlines()[0],
+            "clang": run([CLANG, "--version"]).splitlines()[0],
         }
         for script in ("parse_c_to_ir.py", "rewrite_ir.py", "ir_to_sv.py"):
             command = [sys.executable, SCRIPT_DIR / script, "--ir-dir", ir_dir]
