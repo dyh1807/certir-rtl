@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   hygiene-c2ir-lean:
-    name: Hygiene, C->IR->SV, Verilator & Lean 4
+    name: Hygiene, Core IR, Lint, TV, Cosim, PPA, Lean 4 & Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -42,11 +42,20 @@ jobs:
       - name: Gate 1 — Static hygiene & zero-sorry check
         run: make hygiene
 
-      - name: Gate 2 — Deterministic C -> IR -> SV & Verilator co-simulation
+      - name: Gate 2 — Deterministic C->IR + Python Core IR -> SV & pre-synthesis IR lint
+        run: make c2ir lint-ir
+
+      - name: Gate 3 — Yosys formal Translation Validation (naive vs opt / FindFirst4)
+        run: make tv
+
+      - name: Gate 4 — Verilator lint & cycle-accurate co-simulation
         run: make cosim
 
-      - name: Gate 3 — Yosys + ABC 12nm proxy PPA check
+      - name: Gate 5 — Yosys + ABC 12nm proxy PPA check
         run: make ppa
 
-      - name: Gate 4 — Lean 4 parameterized (forall N) & bv_decide proofs
+      - name: Gate 6 — Lean 4 parameterized, contract & sequential proofs (zero sorry)
         run: make lean
+
+      - name: Gate 7 — v0.2 unit & integration tests
+        run: make test
