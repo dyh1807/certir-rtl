@@ -163,14 +163,18 @@ def check_equiv_simple(
         ys_path = Path(td) / "tv.ys"
         ys_path.write_text(script, encoding="utf-8")
         t0 = time.perf_counter()
-        proc = subprocess.run(
-            [str(yosys_bin), "-Q", "-T", "-s", str(ys_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            timeout=timeout_s,
-        )
+        try:
+            proc = subprocess.run(
+                [str(yosys_bin), "-Q", "-T", "-s", str(ys_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            wall = time.perf_counter() - t0
+            return False, wall, f"TIMEOUT after {timeout_s:.1f}s"
         wall = time.perf_counter() - t0
     if proc.returncode == 0:
         return True, wall, "equiv_status -assert PASS"
@@ -265,6 +269,9 @@ def verify_pair(
         return TVResult(label, rel_g, rel_t, "yosys+abc_cec", ok, round(wall, 3), detail)
 
     ok, wall, detail = check_equiv_simple(yosys_bin, gold_sv, gold_top, gate_sv, gate_top)
+    if not ok and detail.startswith("TIMEOUT") and abc_bin is not None:
+        ok2, wall2, detail2 = check_abc_cec(yosys_bin, abc_bin, gold_sv, gold_top, gate_sv, gate_top)
+        return TVResult(label, rel_g, rel_t, "yosys+abc_cec", ok2, round(wall + wall2, 3), detail2)
     return TVResult(label, rel_g, rel_t, "yosys_equiv_simple", ok, round(wall, 3), detail)
 
 
@@ -288,7 +295,7 @@ def build_default_pairs(sv_dir: Path) -> list[tuple[str, Path, str, Path, str, b
             f"rename_freelist_prefix_N{n}_naive",
             sv_dir / f"rename_freelist_prefix_N{n}_opt.sv",
             f"rename_freelist_prefix_N{n}_opt",
-            n >= 64,
+            n >= 32,
         ))
         ff4_sv = sv_dir / f"rename_freelist_prefix_N{n}_ff4.sv"
         if ff4_sv.is_file():
@@ -298,7 +305,7 @@ def build_default_pairs(sv_dir: Path) -> list[tuple[str, Path, str, Path, str, b
                 f"rename_freelist_prefix_N{n}_naive",
                 ff4_sv,
                 f"rename_freelist_prefix_N{n}_ff4",
-                n >= 64,
+                n >= 32,
             ))
         # 3. Python Core IR freelist_alloc4: naive === opt and naive === ff4
         fa_naive = sv_dir / f"freelist_alloc4_N{n}_naive.sv"
@@ -311,7 +318,7 @@ def build_default_pairs(sv_dir: Path) -> list[tuple[str, Path, str, Path, str, b
                 f"freelist_alloc4_N{n}_naive",
                 fa_opt,
                 f"freelist_alloc4_N{n}_opt",
-                n >= 64,
+                n >= 32,
             ))
         if fa_naive.is_file() and fa_ff4.is_file():
             pairs.append((
@@ -320,7 +327,7 @@ def build_default_pairs(sv_dir: Path) -> list[tuple[str, Path, str, Path, str, b
                 f"freelist_alloc4_N{n}_naive",
                 fa_ff4,
                 f"freelist_alloc4_N{n}_ff4",
-                False,  # Even N=64 proves in ~4s with pure equiv_simple!
+                n >= 32,
             ))
     return pairs
 
