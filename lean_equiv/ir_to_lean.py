@@ -96,8 +96,9 @@ class Circuit:
         self.iw = n.bit_length() - 1
         self.cw = self.iw + 1
         self.ins, self.outs = interface(mod, n)
-        require((doc["ir_version"], doc["module"], doc["params"]["N"], doc["variant"])
-                == ("0.1", mod, n, "opt_tree" if opt else "naive_linear"),
+        require((doc["ir_version"] in ("0.1", "0.2")) and
+                (doc["module"], doc["params"]["N"]) == (mod, n) and
+                doc["variant"] in ({"opt_tree", "opt_findfirst4"} if opt else {"naive_linear"}),
                 "wrong version, module, size or variant")
         require(doc["state_regs"] == [] and doc["sram_ports"] == [],
                 "expected a combinational benchmark")
@@ -195,10 +196,55 @@ class Circuit:
                 f"expected {length} one-bit lanes")
         return tuple(values)
 
+    def find_first4(self, mask):
+        """Pure-boolean balanced binary-merge Top4 tree in Lean BitVec."""
+        z1 = literal(0, 1)
+        zi = literal(0, self.iw)
+
+        def merge4(left, right):
+            (lv0, lv1, lv2, lv3), (li0, li1, li2, li3) = left
+            (rv0, rv1, rv2, rv3), (ri0, ri1, ri2, ri3) = right
+            v0 = self.binary("|||", lv0, rv0)
+            v1 = self.binary("|||", self.binary("|||", lv1, self.binary("&&&", lv0, rv0)), rv1)
+            v2 = self.binary(
+                "|||",
+                self.binary("|||", lv2, self.binary("&&&", lv1, rv0)),
+                self.binary("|||", self.binary("&&&", lv0, rv1), rv2),
+            )
+            v3 = self.binary(
+                "|||",
+                self.binary("|||", lv3, self.binary("&&&", lv2, rv0)),
+                self.binary(
+                    "|||",
+                    self.binary("&&&", lv1, rv1),
+                    self.binary("|||", self.binary("&&&", lv0, rv2), rv3),
+                ),
+            )
+            i0 = self.mux(lv0, li0, ri0)
+            i1 = self.mux(lv1, li1, self.mux(lv0, ri0, ri1))
+            i2 = self.mux(lv2, li2, self.mux(lv1, ri0, self.mux(lv0, ri1, ri2)))
+            i3 = self.mux(lv3, li3, self.mux(lv2, ri0, self.mux(lv1, ri1, self.mux(lv0, ri2, ri3))))
+            return (v0, v1, v2, v3), (i0, i1, i2, i3)
+
+        def walk(lo, hi):
+            if hi - lo == 1:
+                return (mask[lo], z1, z1, z1), (literal(lo, self.iw), zi, zi, zi)
+            mid = (lo + hi) // 2
+            return merge4(walk(lo, mid), walk(mid, hi))
+
+        return walk(0, self.n)
+
     def macro(self, op, args, attrs, field, width):
         require(attrs.get("entries", self.n) == self.n, "wrong macro entry count")
         tree = op.endswith("_tree")
         flat = tuple(x for arg in args for x in (arg if isinstance(arg, tuple) else (arg,)))
+        if op == "find_first4_tree":
+            valids, indices = self.find_first4(self.bits(flat, self.n))
+            slot = attrs["slot"]
+            res = attrs["result"]
+            require(res in ("valid", "index") and type(slot) is int and 0 <= slot < 4,
+                    "invalid find_first4_tree attrs")
+            return valids[slot] if res == "valid" else indices[slot]
         if op in ("priority_chain", "balanced_select_tree"):
             if len(flat) == 2 * self.n:
                 a = self.bits(flat[:self.n], self.n)
@@ -293,7 +339,8 @@ class Circuit:
                 val = self.mux(*args)
             else:
                 require(op in ("priority_chain", "balanced_select_tree", "prefix_sum_chain",
-                               "prefix_sum_tree", "popcount_tree"), f"unknown op {op}")
+                               "prefix_sum_tree", "popcount_tree", "find_first4_tree"),
+                        f"unknown op {op}")
                 val = self.macro(op, args, attrs, attrs.get("result", hint), w)
                 if "lane" in attrs:
                     val = self.project(val, attrs["lane"])
@@ -379,6 +426,23 @@ theorem alloc_N{n} {sig} (slot : Fin 4) :
     return "import ParamProofs\n\n" + body + "\n"
 
 
+def instance_findfirst4(n):
+    return f"""import ContractRefinement
+
+theorem findfirst4_equiv_N{n} (mask : List Bool) (_size : mask.length = {n}) (req : Req4) :
+    findFirst4Alloc4FromTop4 mask (evalTree (buildTree 0 mask)) req = exactAlloc4 mask req :=
+  findFirst4_balanced_equiv mask req
+
+theorem sat4_equiv_N{n} (mask : List Bool) (_size : mask.length = {n}) (req : Req4) :
+    sat4Alloc4 mask req = exactAlloc4 mask req :=
+  sat4_prefix_equiv mask req
+
+theorem findfirst4_conservation_N{n} (mask : List Bool) (_size : mask.length = {n}) (req : Req4) :
+    popcount (exactAlloc4 mask req).nextMask + okCount (exactAlloc4 mask req) = popcount mask :=
+  alloc4_popcount_conservation mask req
+"""
+
+
 def generate(ir_dir=DEFAULT_IR, dest=HERE / "generated"):
     use_files = any(ir_dir.glob("*.ir.json"))
     outputs = {}
@@ -400,6 +464,8 @@ def generate(ir_dir=DEFAULT_IR, dest=HERE / "generated"):
             except (ValueError, TypeError, KeyError) as exc:
                 raise ValueError(f"{mod} N={n}: {exc}") from exc
             outputs[f"ParamInst_{mod}_N{n}.lean"] = instance(mod, n)
+    for n in SIZES:
+        outputs[f"ParamInst_findfirst4_N{n}.lean"] = instance_findfirst4(n)
     dest.mkdir(parents=True, exist_ok=True)
     for name, source in outputs.items():
         (dest / name).write_text(source, encoding="utf-8")

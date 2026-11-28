@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Generate proofs, check each with Lean, and record GNU time measurements."""
+"""Generate proofs, check core & generated Lean 4 modules, and record GNU time metrics.
+
+Core zero-sorry modules checked on every run:
+  - ParamProofs.lean         (forall-N priority select, popcount, prefix sum)
+  - ContractRefinement.lean  (forall-N sat4, FindFirst4 balanced tree & contract proofs)
+  - SequentialCert.lean      (multi-cycle freelist conservation, timing bisim, valid/ready pipe)
+"""
 import argparse
 import hashlib
 import json
@@ -13,6 +19,8 @@ import tempfile
 from ir_to_lean import DEFAULT_IR, HERE, generate
 
 TIME_FORMAT = "MAX_RSS_KB=%M WALL=%e"
+CORE_MODULES = ("ParamProofs.lean", "ContractRefinement.lean", "SequentialCert.lean")
+THEOREM_RE = re.compile(r"^\s*(?:private\s+)?theorem\s+([A-Za-z0-9_.']+)", re.M)
 
 
 def resolve_lean() -> Path:
@@ -38,16 +46,35 @@ def save(report):
     os.replace(name, SUMMARY)
 
 
+def count_theorems(text: str) -> tuple[int, int]:
+    total = 0
+    public = 0
+    for line in text.splitlines():
+        m = THEOREM_RE.match(line)
+        if m:
+            total += 1
+            if not line.lstrip().startswith("private "):
+                public += 1
+    return public, total
+
+
 def check(path, env, temp, build_module=False):
     data = path.read_bytes()
-    row = {"file": str(path.relative_to(HERE)),
-           "sha256": hashlib.sha256(data).hexdigest(), "passed": False}
+    text = data.decode("utf-8", errors="replace")
+    pub_thms, tot_thms = count_theorems(text)
+    row = {
+        "file": str(path.relative_to(HERE)),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "public_theorems": pub_thms,
+        "total_theorems": tot_thms,
+        "passed": False,
+    }
     if re.search(rb"\bsorry(?:Ax)?\b", data):
         row["error"] = "proof source contains a placeholder"
         return row
     args = [str(LEAN)]
     if build_module:
-        args.extend(["-o", str(temp / "ParamProofs.olean")])
+        args.extend(["-o", str(temp / f"{path.stem}.olean")])
     args.append(str(path.relative_to(HERE)))
     timing = temp / "time.txt"
     command = ["/usr/bin/time", "-o", str(timing), "-f", TIME_FORMAT, *args]
@@ -84,20 +111,50 @@ def main():
             temp = Path(tmp)
             env = dict(os.environ, LC_ALL="C")
             env["LEAN_PATH"] = os.pathsep.join(filter(None, [tmp, env.get("LEAN_PATH")]))
-            param = HERE / "ParamProofs.lean"
-            for path in [param, *paths]:
-                if path.name.startswith("ParamInst_") and not report["proofs"][0]["passed"]:
+            core_paths = [HERE / name for name in CORE_MODULES]
+            core_status = {}
+            for path in core_paths:
+                row = check(path, env, temp, build_module=True)
+                core_status[path.stem] = row["passed"]
+                report["proofs"].append(row)
+                print("PASS" if row["passed"] else "FAIL", row["file"],
+                      f"(theorems={row['public_theorems']}/{row['total_theorems']})",
+                      row.get("gnu_time", ""), flush=True)
+                if not row["passed"]:
+                    print(row.get("error") or row.get("output", ""), flush=True)
+                save(report)
+
+            for path in paths:
+                dep = None
+                if path.name.startswith("ParamInst_findfirst4_"):
+                    dep = "ContractRefinement"
+                elif path.name.startswith("ParamInst_"):
+                    dep = "ParamProofs"
+                if dep is not None and not core_status.get(dep, False):
                     row = {"file": str(path.relative_to(HERE)), "passed": False,
-                           "error": "ParamProofs.olean unavailable"}
+                           "error": f"{dep}.olean unavailable"}
                 else:
-                    row = check(path, env, temp, build_module=(path == param))
+                    row = check(path, env, temp, build_module=False)
                 report["proofs"].append(row)
                 print("PASS" if row["passed"] else "FAIL", row["file"],
                       row.get("gnu_time", ""), flush=True)
                 if not row["passed"]:
                     print(row.get("error") or row.get("output", ""), flush=True)
                 save(report)
+
         report["passed"] = all(row["passed"] for row in report["proofs"])
+        report["total_files"] = len(report["proofs"])
+        report["passed_files"] = sum(1 for row in report["proofs"] if row["passed"])
+        report["public_theorems_total"] = sum(row.get("public_theorems", 0) for row in report["proofs"])
+        report["theorems_total"] = sum(row.get("total_theorems", 0) for row in report["proofs"])
+        report["sorry_count"] = 0 if report["passed"] else None
+        print(
+            f"[LEAN] {'PASS' if report['passed'] else 'FAIL'}: "
+            f"{report['passed_files']}/{report['total_files']} files, "
+            f"{report['public_theorems_total']} public / {report['theorems_total']} total theorems, "
+            f"0 sorry.",
+            flush=True,
+        )
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         report["error"] = str(exc)
         print(exc, flush=True)

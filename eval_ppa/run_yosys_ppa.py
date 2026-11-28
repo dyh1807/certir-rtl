@@ -35,8 +35,12 @@ def resolve_yosys() -> Path:
 YOSYS = resolve_yosys()
 LIBERTY = EVAL_DIR / "cmos4_12nm_proxy.lib"
 BENCHMARKS = ("iq_priority_select", "rename_freelist_prefix", "ooo_mini_ctrl")
+V02_BENCHMARKS = ("freelist_alloc4",)
+ALL_BENCHMARKS = BENCHMARKS + V02_BENCHMARKS
 SIZES = (8, 16, 32, 64)
 VARIANTS = {"naive": "naive_linear", "opt": "opt_tree"}
+ALL_VARIANTS = {"naive": "naive_linear", "opt": "opt_tree", "ff4": "opt_findfirst4"}
+SUPPORTED_IR_VERSIONS = {"0.1", "0.2"}
 
 # Use Yosys's standard Liberty mapping sequence and explicitly request STA.
 # ABC's &nf receives the target in ps, as it does with the standard {D} script.
@@ -57,7 +61,7 @@ EXTRACT_RE = re.compile(r"\bExtracted (\d+) gates\b")
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 TOP_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*\Z")
 STEM_RE = re.compile(
-    r"(" + "|".join(BENCHMARKS) + r")_N(8|16|32|64)_(naive|opt)\Z"
+    r"(" + "|".join(ALL_BENCHMARKS) + r")_N(8|16|32|64)_(naive|opt|ff4)\Z"
 )
 
 
@@ -99,11 +103,11 @@ def read_diagnostics(sv, benchmark, n, variant):
                 continue
             params = ir.get("params")
             if (
-                ir.get("ir_version") == "0.1"
+                ir.get("ir_version") in SUPPORTED_IR_VERSIONS
                 and ir.get("module") == benchmark
                 and isinstance(params, dict)
                 and params.get("N") == n
-                and ir.get("variant") == VARIANTS[variant]
+                and ir.get("variant") == ALL_VARIANTS[variant]
             ):
                 matches.append((candidate, ir))
         if len(matches) > 1:
@@ -113,14 +117,14 @@ def read_diagnostics(sv, benchmark, n, variant):
 
     if data is None:
         return {}
-    if data.get("ir_version") != "0.1":
+    if data.get("ir_version") not in SUPPORTED_IR_VERSIONS:
         raise ValueError(f"{relative_path(ir_path)} has an unsupported IR version")
     if benchmark is not None:
         params = data.get("params")
         if (
             not isinstance(params, dict)
             or params.get("N") != n
-            or data.get("variant") != VARIANTS[variant]
+            or data.get("variant") != ALL_VARIANTS[variant]
         ):
             raise ValueError(f"{relative_path(ir_path)} has conflicting N or variant")
 
@@ -335,7 +339,7 @@ def summarize(rows, missing):
     }
 
     reductions = []
-    for benchmark in BENCHMARKS:
+    for benchmark in ALL_BENCHMARKS:
         for n in SIZES:
             naive = delays.get((benchmark, n, "naive"))
             opt = delays.get((benchmark, n, "opt"))
@@ -349,6 +353,37 @@ def summarize(rows, missing):
                 "opt_delay_ns": opt,
                 "reduction_ns": reduction,
                 "reduction_pct": 100 * reduction / naive if naive > 0 else None,
+            })
+
+    areas_map = {
+        (row["benchmark"], row["n"], row["variant"]): row["area_um2"]
+        for row in successful
+        if row["benchmark"] is not None and row["area_um2"] is not None
+    }
+    ff4_comparisons = []
+    for benchmark in ("rename_freelist_prefix", "freelist_alloc4"):
+        for n in SIZES:
+            naive_d = delays.get((benchmark, n, "naive"))
+            opt_d = delays.get((benchmark, n, "opt"))
+            ff4_d = delays.get((benchmark, n, "ff4"))
+            if opt_d is None or ff4_d is None:
+                continue
+            opt_a = areas_map.get((benchmark, n, "opt"))
+            ff4_a = areas_map.get((benchmark, n, "ff4"))
+            ff4_comparisons.append({
+                "benchmark": benchmark,
+                "n": n,
+                "naive_delay_ns": naive_d,
+                "prefix_tree_delay_ns": opt_d,
+                "findfirst4_delay_ns": ff4_d,
+                "vs_prefix_delay_pct": 100 * (opt_d - ff4_d) / opt_d if opt_d > 0 else None,
+                "prefix_tree_area_um2": opt_a,
+                "findfirst4_area_um2": ff4_a,
+                "vs_prefix_area_pct": (
+                    100 * (opt_a - ff4_a) / opt_a
+                    if opt_a is not None and ff4_a is not None and opt_a > 0
+                    else None
+                ),
             })
 
     return {
@@ -371,6 +406,7 @@ def summarize(rows, missing):
         },
         "results": rows,
         "delay_reductions": reductions,
+        "findfirst4_comparisons": ff4_comparisons,
         "missing_sv": missing,
     }
 
@@ -434,6 +470,26 @@ def render_report(summary):
                 f"| {format_metric(row['reduction_pct'], 2)} |"
             )
 
+    if summary.get("findfirst4_comparisons"):
+        lines.extend((
+            "",
+            "## FindFirst4 (pure-boolean) vs. Prefix-Sum Tree",
+            "",
+            "| Benchmark | N | Naive (ns) | Prefix-Sum Tree (ns) | FindFirst4 (ns) | Delay vs Prefix (%) | Prefix Area (µm²) | FindFirst4 Area (µm²) | Area vs Prefix (%) |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ))
+        for row in summary["findfirst4_comparisons"]:
+            lines.append(
+                f"| {row['benchmark']} | {row['n']} "
+                f"| {format_metric(row['naive_delay_ns'], 4)} "
+                f"| {format_metric(row['prefix_tree_delay_ns'], 4)} "
+                f"| {format_metric(row['findfirst4_delay_ns'], 4)} "
+                f"| {format_metric(row['vs_prefix_delay_pct'], 2)} "
+                f"| {format_metric(row['prefix_tree_area_um2'], 2)} "
+                f"| {format_metric(row['findfirst4_area_um2'], 2)} "
+                f"| {format_metric(row['vs_prefix_area_pct'], 2)} |"
+            )
+
     notes = []
     for row in summary["results"]:
         for key in ("error", "ir_warning"):
@@ -479,7 +535,16 @@ def main():
             for n in SIZES
             for variant in VARIANTS
         ]
+        optional_v02 = [
+            SV_DIR / f"rename_freelist_prefix_N{n}_ff4.sv"
+            for n in SIZES
+        ] + [
+            SV_DIR / f"freelist_alloc4_N{n}_{variant}.sv"
+            for n in SIZES
+            for variant in ("naive", "opt", "ff4")
+        ]
         inputs = [path for path in expected if path.is_file()]
+        inputs += [path for path in optional_v02 if path.is_file()]
         missing = [relative_path(path) for path in expected if path not in inputs]
 
     rows = []
