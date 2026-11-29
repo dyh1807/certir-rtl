@@ -12,9 +12,9 @@ concurrency:
 
 jobs:
   hygiene-c2ir-lean:
-    name: Hygiene, Core IR, Lint, TV, Cosim, PPA, Lean 4 & Tests
+    name: Hygiene, Core IR, Lint, TV, Cosim, PPA, Lean 4, v0.3 Seq TV/Mech Lean & Tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -54,8 +54,14 @@ jobs:
       - name: Gate 5 — Yosys + ABC 12nm proxy PPA check
         run: make ppa
 
-      - name: Gate 6 — Lean 4 parameterized, contract & sequential proofs (zero sorry)
+      - name: Gate 6 — Lean 4 v0.2 parameterized, contract & sequential proofs (zero sorry)
         run: make lean
 
-      - name: Gate 7 — v0.2 unit & integration tests
+      - name: Gate 7 — Stateful IR v0.3 generation, SV emit & Layer B evert-DFF one-step SV TV
+        run: make seq-ir seq-tv
+
+      - name: Gate 8 — Layer A mechanical IR v0.3 -> Lean 4 export, rfl bindings & axiom audit
+        run: make seq-lean
+
+      - name: Gate 9 — Full v0.2 & v0.3 unit & fault-injection tests
         run: make test
