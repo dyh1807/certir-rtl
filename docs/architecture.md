@@ -36,8 +36,25 @@
 
 ## 4. 为什么引入 Lean 4，而不是只用 `yosys eqy` / 固定位宽 SAT？
 
-固定位宽等价检查工具（`eqy`、`Bitwuzla`、`Formality`）在 `N` 较小时很有效，但在参数化 DSE 扫描（`N = 8 → 16 → 32 → 64 → 128`）中必须对每个具体配置反复重跑，且在前缀求和/算术类结构上呈指数级膨胀（实测 `rename_freelist_prefix` 在 `N=64` 上 `bv_decide` 已达 `37.51 s` / `1.12 GB`）。
+固定位宽等价检查工具（`eqy`、`Bitwuzla`、`Formality`）在 `N` 较小时很有效，但在参数化 DSE 扫描（`N = 8 → 16 → 32 → 64 → 128`）中必须对每个具体配置反复重跑，且在前缀求和/算术类结构上呈指数级膨胀（实测 `rename_freelist_prefix` 在 `N=64` 上 `bv_decide` 已达 `37.51 s` / `1.12 GB`）。更根本的是，对于**跨状态编码等价**（如环形 `FIFO` ↔ 位向量 `FindFirst4` 物理寄存器置换双模拟 `∃ π : PhysPerm N`）以及**改变流水延迟的弹性精化**（1 级组合参考 → 2 级带同周期 `flush` 的 `valid/ready` 流水线），纯位级组合等价检查（`cec`）根本不适用，而无关系环境约束的位级时序等价检查（`dsec`）也会因物理寄存器编号差异或周期延迟差异直接报错。
 
-**Lean 4 的核心护城河在于参数化 `∀ N` 结构归纳认证**：
-- 在 `lean_equiv/ParamProofs.lean` 中，对任意队列深度 `N` 一次性证明 `IR_naive ≡ IR_opt`（耗时仅 `1.06 s`），在 DSE 扫描不同 `N` 时通过 `ParamInst` 以 **`O(1)` 恒定开销（`~1.0 s`，`N=64` 快 `37.9×`）** 直接生成带内核检验的等价证书。
-- 同时保留 `bv_decide` 作为临时/非模板化定制改写的全自动兜底路径，以及面向未来跨周期流水线重定时精化证明的统一底座。
+**Lean 4 的核心护城河在于参数化 `∀ N` / `∀ W` 结构归纳与关系精化认证**：
+- 在 v0.2 `lean_equiv/ParamProofs.lean` 与 `ContractRefinement.lean` 中，对任意队列深度 `N` 一次性证明组合等价，并以 `O(1)` 恒定开销实例化；
+- 在 v0.3 机械验证套件（`StatefulRenameBisim.lean`、`HWRenameRefinement.lean`、`SpeculativePipeRefinement.lean`）中，完全摒弃 `bv_decide`，仅依赖严格标准公理（`propext`、`Classical.choice`、`Quot.sound`）完成任意规模置换双模拟与弹性流水线精化，并通过机械生成的纯 `rfl` 绑定直接挂接导出 IR。
+
+---
+
+## 5. v0.3 双层机械形式化闭环：为什么需要 Layer A + Layer B 联合兜底？
+
+在有状态微架构与改延迟优化中，**单一验证层无法闭合端到端可信基（TCB）**。`certir-rtl v0.3` 以同一份 **SHA-256 锚定的有状态 Hardware IR v0.3 JSON**（`docs/ir_spec.md`）作为枢纽，构建传递闭环：
+
+1. **Layer A — 机械 IR→Lean 4 精化与双模拟（`lean_equiv/ir_to_lean_mech.py` + `run_mech_proofs.py`）**：
+   - 将 IR v0.3 JSON 确定性编译为 `lean_equiv/generated_v03/Gen_<module>.lean`（内嵌源 JSON 的 SHA-256 哈希，零人工抄写）；
+   - 通过纯 `rfl` 绑定将机械导出的 `initState`/`step` 与参数化 Lean 4 定理无缝对接，验证跨周期协议、工作守恒、checkpoint/flush 语义与流精化；
+   - **不可替代性（Fault 1 实证）**：当 `stage2_spec_pipe_W16_bug_flush_prio` 反转 `s1_valid_q` 的 `flush`-vs-`alloc` 优先级时，单周期输出对比全部误报通过，而 Layer A Lean 核直接拒绝并在核内构造出 3 周期幽灵提交反例。
+2. **Layer B — 独立 `RefSV(IR)` + Yosys 触发器外翻单步 SV TV（`c2ir/sv_step_tv.py`）**：
+   - 独立于 `c2ir/ir_to_sv_seq.py`（零代码共享）直接由 IR JSON 生成朴素线性参考步进核 `RefSV(IR)`；
+   - 对 `RefSV` 与导出 SV 统一执行 `proc -noopt; expose -evert-dff -sep __ t:$dff; opt_clean` 及 `select -assert-none t:$*dff* t:$*sdff* t:$*adff* t:$*dlatch*`，在全部 `(cur_state, rst, inputs)` 空间上证明次态、同步复位值、输出与时钟归属逐位精确一致；
+   - **不可替代性（Fault 2 实证）**：当后端 `ir_to_sv_seq.py` 存在单比特次态/复位/输出生成缺陷而 IR 未变时，Layer A 完全盲区，而 Layer B 以 **6/6 fail-closed** 精准拦截并定位失配类型。
+
+由此，后端 SV 代码生成器（`c2ir/ir_to_sv_seq.py`）与微架构重写规则均被**移出 TCB**；保留在 TCB 内的仅有 Lean 4.36.0 标准核、Yosys/`yosys-abc` 单步组合等价器、小而可审计的 IR 语义桥（`IRPrimitives.lean` + `ir_to_lean_mech.py` ↔ `RefSV(IR)`）及由工具断言的同步单时钟复位契约。详见 [docs/v0.3_upgrade_guide.md](v0.3_upgrade_guide.md)。

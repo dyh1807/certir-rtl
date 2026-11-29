@@ -1,8 +1,9 @@
-"""Embedded Python Core IR v0.2 builder for CertIR-RTL.
+"""Embedded Python Core IR v0.2 & Stateful Hardware IR v0.3 builders for CertIR-RTL.
 
 Constructs typed, validated Hardware IR JSON directly in Python without
 depending on Clang AST quirks, while remaining 100% interoperable with
-c2ir/ir_to_sv.py, c2ir/ir_lint.py, c2ir/verify_tv.py, eval_ppa/, and lean_equiv/.
+c2ir/ir_to_sv.py, c2ir/ir_to_sv_seq.py, c2ir/ir_lint.py, c2ir/verify_tv.py,
+c2ir/sv_step_tv.py, eval_ppa/, and lean_equiv/.
 """
 
 from .builder import (
@@ -24,6 +25,21 @@ from .builder import (
     validate_ir,
     write_ir_json,
 )
+from .seq import (
+    SEQ_IR_VERSION,
+    SEQ_SUPPORTED_IR_VERSIONS,
+    SeqIRBuilder,
+    SeqSignal,
+    SeqTop4Signals,
+    expand_words,
+    get_comb_nodes,
+    ir_sha256_bytes,
+    ir_sha256_file,
+    is_stateful_ir,
+    read_seq_ir_json,
+    validate_seq_ir,
+    write_seq_ir_json,
+)
 
 __all__ = [
     "BINARY_WORD_OPS",
@@ -43,4 +59,17 @@ __all__ = [
     "read_ir_json",
     "validate_ir",
     "write_ir_json",
+    "SEQ_IR_VERSION",
+    "SEQ_SUPPORTED_IR_VERSIONS",
+    "SeqIRBuilder",
+    "SeqSignal",
+    "SeqTop4Signals",
+    "expand_words",
+    "get_comb_nodes",
+    "ir_sha256_bytes",
+    "ir_sha256_file",
+    "is_stateful_ir",
+    "read_seq_ir_json",
+    "validate_seq_ir",
+    "write_seq_ir_json",
 ]

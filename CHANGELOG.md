@@ -1,7 +1,37 @@
 # 更新日志（CHANGELOG）
 
 本文件以清晰易懂的方式记录 `CertIR-RTL` 每个版本的重大功能新增、改进、修复及兼容性影响。
-如需 3 分钟上手指南、前后架构对比图与一键复现命令，请阅读 [docs/v0.2_upgrade_guide.md](docs/v0.2_upgrade_guide.md)。
+如需快速上手指南、架构图与一键复现命令，请阅读 [docs/v0.3_upgrade_guide.md](docs/v0.3_upgrade_guide.md)（v0.2 变更见 [docs/v0.2_upgrade_guide.md](docs/v0.2_upgrade_guide.md)）。
+
+---
+
+## [v0.3.0] — 有状态 Hardware IR v0.3、机械 Lean 4 导出与单步外翻触发器 SV 翻译验证
+
+### 新增（Added）
+
+1. **有状态 Hardware IR v0.3 规范与构建器（`ir_core/seq.py`、`ir_core/seq_models.py`、`docs/ir_spec.md`）**
+   - 在 `docs/ir_spec.md` 与 `ir_core/seq.py`（`SeqIRBuilder`、`validate_ir`）中引入一等时序状态表示：`state_regs`、`reset_map`、`comb_nodes`、`next_state_map`、`output_map`，以及状态/位宽原语 `state_read`、`zext`、`trunc`，完整兼容 `"ir_version": "0.1" | "0.2" | "0.3"`。
+   - 新增 `ir_core/seq_models.py`，确定性生成 33 份 IR v0.3 模型（`out/ir_v03/`）：2 级带同周期 `flush` 推测冲刷的 `valid/ready` 弹性流水线（`stage1_ref_W16`、`stage2_spec_pipe_W16` 及 Fault 1 对照变体 `stage2_spec_pipe_W16_bug_flush_prio`）、`N ∈ {8, 16, 32, 64, 128}` 有状态 4 路重命名与自由表（`fifo_freelist_rename_N{N}` 与 `ff4_freelist_rename_N{N}`）及组合扩展基线。
+2. **确定性有状态 SV 生成器与 Layer B 单步外翻触发器 SV TV（`c2ir/ir_to_sv_seq.py`、`c2ir/sv_step_tv.py` / `make seq-ir seq-tv`）**
+   - `c2ir/ir_to_sv_seq.py` 将有状态 IR v0.3 确定性编译为可综合 SystemVerilog（零 `(* keep *)`），并内置 Fault 2 缺陷注入测试钩子。
+   - `c2ir/sv_step_tv.py` 独立生成朴素参考步进核 `RefSV(IR)`（与 `ir_to_sv_seq.py` 零代码共享），借助 Yosys `proc -noopt; expose -evert-dff -sep __ t:$dff; opt_clean` 与 `select -assert-none t:$*dff* t:$*sdff* t:$*adff* t:$*dlatch*` 断言零隐藏锁存器/异步触发器，并在全 `(cur_state, rst, inputs)` 空间上证明次态、同步复位值、输出与时钟逐位等价（**33/33 PASS**，兼容 Ubuntu 24.04 Yosys 0.33+，失败时自动拆分 `rst=1`/`rst=0` 精确诊断）。
+3. **Layer A 机械 IR→Lean 4 导出器、纯 `rfl` 绑定与 65 定理全量公理审计（`lean_equiv/` / `make seq-lean`）**
+   - 新增 `lean_equiv/ir_to_lean_mech.py`：零人工抄写将任意 IR v0.3 JSON 确定性编译为 `lean_equiv/generated_v03/Gen_<module>.lean`（内嵌源 JSON SHA-256 摘要、`State`/`Input`/`Output`、`initState` 与 `step`）。
+   - 新增 `lean_equiv/gen_mech_bindings.py`：生成 `Bind_rename_N{8,16,32,64,128}.lean`，以纯定义等价（`rfl`）直接挂接导出模块。
+   - 新增 4 个零 `sorry`、零 `bv_decide` 核心 Lean 4.36.0 模块：`IRPrimitives.lean`（3 定理）、`StatefulRenameBisim.lean`（16 定理，任意规模 `PhysPerm N` 置换双模拟 + 精确工作守恒 + 6 类事件 + PRF 观测等价 + `opFindFirst4Tree` 规格证明）、`HWRenameRefinement.lean`（4 定理，`∀ iw ≥ 3` 位精确硬件精化）、`SpeculativePipeRefinement.lean`（12 定理，`∀ W` 2 级推测冲刷弹性流水线精化 + 直接绑定 `Gen_stage1_ref_W16`/`Gen_stage2_spec_pipe_W16` + Fault 1 3 周期幽灵提交形式化反例）。
+   - 新增 `lean_equiv/run_mech_proofs.py`：在临时编译目录隔离 `.olean` 产物，执行全部 **65/65** 公开定理的 `#print axioms` 审计（严格子集 `{propext, Classical.choice, Quot.sound}`，禁止 `sorry`/`sorryAx`/`Lean.ofReduceBool`/`bv_decide`）并校验 Fault 1 被 Lean 4 核拒绝。
+4. **v0.3 单元与双向故障注入测试套件（`tests/test_v03_seq.py`、`tests/test_v03_lean.py`）与升级文档（`docs/v0.3_upgrade_guide.md`）**
+   - 覆盖有状态 IR 校验、SV 零 `(* keep *)` 确定性、**6/6 Fault 2** 后端 SV 缺陷 fail-closed 检测、机械 Lean 导出确定性/SHA-256 溯源、静态零 `sorry`/零 `bv_decide` 检查与 **Fault 1** Lean 拒绝测试。
+
+### 改进（Changed）
+
+- **扩展 Harness 门禁与 CI（`Makefile` & `.github/workflows/ci.yml`）**：新增 `make seq-ir`、`make seq-tv`、`make seq-lean` 目标并接入 `make check`（共 11 道门禁）与 GitHub Actions CI（`timeout-minutes: 30`）；`make clean` 与 `.gitignore` 同步覆盖 `lean_equiv/generated_v03/` 与 `*.olean` 产物。
+- **同步更新仓库文档**：更新 `docs/ir_spec.md`、`docs/architecture.md`、`docs/harness.md`、`README.md` 与 `AGENTS.md` 以反映有状态 IR v0.3 与双层机械形式化验证架构。
+
+### 迁移与向后兼容影响（Migration & Compatibility）
+
+- **100% 向后兼容 v0.1 / v0.2**：所有原有 `c_src/`、`ir_core/builder.py`、`c2ir/` 组合流水线、`eval_ppa/` 与 v0.2 Lean 4 证明文件均保持原样运行，`make c2ir`、`make lint-ir`、`make tv`、`make cosim`、`make ppa`、`make lean` 行为不变。
+- **零新增外部依赖**：完全复用现有 `python3`、`yosys`（含 `yosys-abc`，兼容 Ubuntu 24.04 Yosys 0.33+）与纯 `Lean 4.36.0`（零 Mathlib）。
 
 ---
 

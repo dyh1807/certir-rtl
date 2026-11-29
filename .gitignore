@@ -4,13 +4,16 @@ build/
 **/__pycache__/
 *.pyc
 *.olean
+*.olean.*
 *.ilean
 *.trace
 *.log
 
 # Generated Lean files & runtime JSON summaries
 lean_equiv/generated/
+lean_equiv/generated_v03/
 lean_equiv/lean_proof_summary.json
+lean_equiv/lean_v03_summary.json
 eval_ppa/ppa_eval_summary.json
 eval_ppa/ppa_report.md
 
