@@ -57,11 +57,11 @@ jobs:
       - name: Gate 6 — Lean 4 v0.2 parameterized, contract & sequential proofs (zero sorry)
         run: make lean
 
-      - name: Gate 7 — Stateful IR v0.3 generation, SV emit & Layer B evert-DFF one-step SV TV
-        run: make seq-ir seq-tv
+      - name: Gate 7 — Stateful IR v0.3 generation, synthesis-contract lint & Layer B evert-DFF SV TV
+        run: make seq-ir seq-lint seq-tv
 
       - name: Gate 8 — Layer A mechanical IR v0.3 -> Lean 4 export, rfl bindings & axiom audit
         run: make seq-lean
 
-      - name: Gate 9 — Full v0.2 & v0.3 unit & fault-injection tests
+      - name: Gate 9 — Full v0.2, v0.3 & synthesis-contract/hybrid-proxy unit & fault-injection tests
         run: make test

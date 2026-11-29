@@ -10,7 +10,7 @@
 
 1. **有状态 Python Core IR v0.3 构建器（`ir_core/seq.py`，v0.3 新增）**：
    - 零外部依赖（纯 Python 标准库），通过 `SeqIRBuilder` / `SeqSignal` / `SeqTop4Signals`（在 `ir_core/__init__.py` 中与 v0.2 `Signal` / `Top4Signals` 并行导出，并在 `ir_core/seq.py` 内保留 `Signal` / `Top4Signals` 别名）一等支持时序状态（`state_regs`、`reset_map`、`comb_nodes`、`next_state_map`、`output_map`）；
-   - 生成的 `*.ir.json` 同时驱动两条独立验证路径：机械编译至 Lean 4（`lean_equiv/ir_to_lean_mech.py`）与确定性生成可综合 SV + 单步外翻触发器 TV（`c2ir/ir_to_sv_seq.py` + `c2ir/sv_step_tv.py`）。
+   - 生成的 `*.ir.json` 直接接入综合前综合契约静态检查（`c2ir/ir_lint.py`），并同时驱动两条独立验证路径：机械编译至 Lean 4（`lean_equiv/ir_to_lean_mech.py`）与确定性生成可综合 SV + 单步外翻触发器 TV（`c2ir/ir_to_sv_seq.py` + `c2ir/sv_step_tv.py`）。
 2. **组合嵌入式 Python Core IR v0.2 构建器（`ir_core/builder.py`，v0.2 保留）**：
    - 零外部依赖，面向快速组合微架构探索，与 `c2ir/ir_lint.py`、`c2ir/rewrite_ir.py`、`c2ir/ir_to_sv.py`、`c2ir/verify_tv.py`、`eval_ppa/` 无缝互通。
 3. **受限周期精确 C++17 子集前端（`c_src/` + `c2ir/parse_c_to_ir.py`，v0.1 保留）**：
@@ -212,9 +212,27 @@ SV_after  <--(Layer B: evert-DFF 1-step TV)--> RefSV(IR_after)  --- IR_after
 
 ---
 
-## 5. 综合前结构反模式静态检查规则（`c2ir/ir_lint.py`，v0.2 保留）
+## 5. 综合前结构反模式与综合契约静态检查规则（`c2ir/ir_lint.py`，统一支持 v0.1 / v0.2 / v0.3）
 
-`make lint-ir` 在综合前亚秒级（`<100 ms`）扫描 IR JSON，拦截 6 类时序/面积反模式：
+`c2ir/ir_lint.py` 统一通过 `ir_core` 校验器与节点提取接口（`validate_seq_ir` / `get_comb_nodes` / `is_stateful_ir`）同时支持**组合 Hardware IR v0.1/v0.2（`nodes`）**、**有状态 Hardware IR v0.3（`comb_nodes` + `state_regs`）**以及含扩展综合契约原语（`slice`、`concat`、`fa_sum`、`fa_carry`、`ha_sum`、`ha_carry`、`le`、`gt`、`ge`、`ne`、`priority_chain_data`）的组合/有状态 IR 文档。
+
+- **命令行入口**：
+  ```bash
+  python3 c2ir/ir_lint.py [targets ...] [--strict-opt] [--fail-on {none,error,warning,advisory,info}] [--json-out PATH]
+  ```
+  支持一次传入单个或多个文件/目录（例如同时检查 `out/ir out/ir_v03`，或分别由 `make lint-ir` 与 `make seq-lint` 执行），单目录静态扫描耗时 `<50–100 ms`。
+- **Python API**：`lint_ir(ir, *, source_label="<memory>") -> list[LintFinding]` 与 `lint_ir_report(ir, *, source_label="<memory>") -> dict`（输出 `cake.ir_lint.v1` 结构化报告）。
+- **4 级严重度排序（`SEVERITY_RANK`）**：
+  - `info`（rank `0`）：综合契约提示（商业综合器可触发 `DP_OP` 融合或 `SELECT_OP` 平衡的结构特征）；在文本与 JSON 报告中完整输出，**不导致** `--strict-opt` 或 `--fail-on error` 门禁失败。
+  - `advisory`（rank `1`）：算法级优化建议（如 `≤4` 路分配仍采用算术前缀树）。
+  - `warning`（rank `2`）：潜在高扇入/面积膨胀风险。
+  - `error`（rank `3`）：明确的时序/面积反模式或破坏商业综合器 datapath 融合契约的结构缺陷。
+- **`--strict-opt` 门禁语义**：
+  - `opt_findfirst4` 变体：强制 **0 `error` / 0 `warning` / 0 `advisory`**（允许 `info`）；
+  - `naive_linear` 基线变体：校验 Linter 确实命中至少一条串行反模式规则（`SERIAL_PRIORITY_CHAIN`、`SERIAL_PREFIX_CHAIN`、`SERIAL_COMPARE_CHAIN` 或 `SERIAL_ONEHOT_IF_CHAIN`），不因基线预期报错而阻断门禁；
+  - `opt_tree` 与全部非基线 v0.3 有状态/组合变体：强制 **0 `error` / 0 `warning`**（允许 `advisory` 与 `info`）。
+
+### 5.1 结构反模式规则（6 条，覆盖 v0.1 / v0.2 `nodes` 与 v0.3 `comb_nodes`）
 
 | 规则 ID | 默认级别 | 触发条件 | 根因与推荐认证重写 |
 |---|---|---|---|
@@ -222,8 +240,69 @@ SV_after  <--(Layer B: evert-DFF 1-step TV)--> RefSV(IR_after)  --- IR_after
 | `SERIAL_PREFIX_CHAIN` | `error` | 存在 `prefix_sum_chain` 节点 | `O(N)` 串行进位链；4 路分配优先重写为 `find_first4_tree`，全前缀场景重写为 `prefix_sum_tree` |
 | `ARITHMETIC_PREFIX_OVERHEAD` | `advisory` | 在 `≤4` 路分配模块中使用 `prefix_sum_tree` | 算术前缀树面积/延迟偏高且易在商业综合器 datapath 重构中触发排序反转；推荐重写为纯布尔 `find_first4_tree` |
 | `WIDE_BARREL_SHIFTER` | `error` | `shl`/`shr` 位宽 `≥32` 且移位量非常量 | 宽位向量按动态索引置位（如 `x \| (1 << idx)`）会综合出巨型桶形移位器；改为按索引寻址的 1-bit 数组或独热译码 |
-| `SERIAL_ONEHOT_IF_CHAIN` | `error` | 存在 `entries ≥ 8` 的 `onehot_mux_chain`，或深度 `≥8` 的串行 `mux` 级联链 | 独热掩码串行 `if` 链综合为 `O(N)` 多路选择器链；重写为 `onehot_select_tree`（平衡 AND-OR 树） |
-| `HIGH_FANIN_STRUCT_RMW` | `error` / `warning` | `struct_rmw`（`struct_width ≥ 128` 且 `write_ports > 2` 或局部窄字段改写）或 `state_regs` 中 `width ≥ 128 ∧ array_len ≥ 16 ∧ write_ports > 2` | 局部字段更新触发整个宽结构体读改写与宽写口膨胀；拆分热字段至独立分体数组 |
+| `SERIAL_ONEHOT_IF_CHAIN` | `error` | 存在 `entries ≥ 8` 的 `onehot_mux_chain`，或深度 `≥8` 的非比较类串行宽位（`width ≥ 2`）`mux` 级联链 | 独热掩码串行 `if` 链综合为 `O(N)` 多路选择器链；重写为 `onehot_select_tree`（平衡 AND-OR 树） |
+| `HIGH_FANIN_STRUCT_RMW` | `error` / `warning` | `struct_rmw`（`struct_width ≥ 128` 且 `write_ports > 2` 或 `field_width * 2 ≤ struct_width ∧ write_ports ≥ 2`）或 `state_regs` 中 `width ≥ 128 ∧ array_len ≥ 16 ∧ write_ports > 2` | 局部字段更新触发整个宽结构体读改写与宽写口膨胀；拆分热字段至独立分体数组 |
+
+### 5.2 综合契约感知规则（5 条，`SYNTH_CONTRACT_RULES`）
+
+针对开源门级映射（`Yosys + ABC`）与商业综合器 datapath / 选择器重构之间已证实的排序反转机理（详见 [docs/ppa_methodology.md](ppa_methodology.md)），`c2ir/ir_lint.py` 在综合前静态识别 5 类综合契约结构：
+
+| 规则 ID | 默认级别 | 触发条件 | 综合契约根因与推荐动作 |
+|---|---|---|---|
+| `DP_OP_FUSIBLE_CLUSTER` | `info` | 最大连续字级 `add`/`sub` 连通簇（经直接边或 `concat`/`zext` 连接）含 `≥8` 个加减节点且中间缩窄位切片断点 `<4` 处 | 商业 datapath 综合可将连续字级加减融合为单个全局 `DP_OP` 风格 CSA/Wallace 压缩树，而开源门级映射不会执行跨加法器 CSA 融合；保留零 `(* keep *)` 的干净字级 `+` 簇，并通过 `eval_ppa/hybrid_proxy.py`（`Y2_DP_Hybrid_ZeroTune`）评估，避免被开源原始延迟误淘汰 |
+| `DP_OP_SLICING_BREAK` | `error` | 存在 `≥4` 处位于 `add`/`sub` 之间的中间缩窄位切片/截断断点（`slice`/`trunc` 输出位宽小于源加法器并直接或经 `concat`/`zext` 馈入下游 `add`/`sub`） | 中间位切片截断会打碎商业综合器的全局 `DP_OP` 风格 CSA 融合，退化为多段碎片化进位链；保持连续统一位宽或零扩展字级加法规约 |
+| `DP_OP_CSA_FRAGMENTATION` | `error` | 存在 `≥8` 个显式门级 CSA 节点（`fa_sum`/`fa_carry`/`ha_sum`/`ha_carry`），或 `≥32` 个 1-bit `bit_xor` 与 `≥32` 个 1-bit `bit_and`（且 `add`/`sub` `≤4` 个）经 `concat`/位打包逻辑馈入末级 `add`/`sub` | 手工门级 CSA/Wallace 树会遮蔽商业综合器的 `DP_OP` 提取（真实延迟与面积双劣化），同时诱骗开源门级映射误将其排在第一；改为干净的连续字级加法规约并用 `Y2_DP_Hybrid_ZeroTune` 排序，或在 `≤4` 路分配中改用纯布尔 `find_first4_tree` |
+| `SELECT_OP_BALANCABLE` | `info` | 存在平坦 1-bit 选择优先扫描（`priority_chain` / `priority_chain_data`），且输入扫描锥中不含深度 `≥8` 的串行多位比较-选择链 | 商业综合器的选择器平衡（`SELECT_OP` 类提取）可将平坦 1-bit 优先扫描折叠为平衡 AOI/OAI 树，而开源门级映射按线性模型估算可能低估其速度；可保留在 DSE 筛选池中与 `balanced_select_tree` / `onehot_select_tree` 并列评估 |
+| `SERIAL_COMPARE_CHAIN` | `error` | 存在深度 `≥8` 的线性 `O(N)` 数值比较-多路选择级联链（`lt`/`le`/`gt`/`ge` 驱动线性 `mux` 级联） | 与平坦 1-bit 优先扫描不同，商业综合器无法自动平衡多位数值大小比较链，延迟随 `N` 线性劣化；必须重写为 `O(log N)` 平衡二叉比较归约树或按高位优先的逐位锦标赛树 |
+
+### 5.3 模型无关的 CAKE JSON 反馈契约
+
+为支持自动化微架构 DSE 与 Agent-in-the-Loop 闭环（完全模型无关、确定性无随机成分），`c2ir/ir_lint.py` 与 `eval_ppa/hybrid_proxy.py` 定义了 4 个带版本号的 JSON 契约：
+
+1. **单模块 IR 诊断报告（`schema_version: "cake.ir_lint.v1"`，`c2ir/ir_lint.py::lint_ir_report`）**：
+   ```json
+   {
+     "schema_version": "cake.ir_lint.v1",
+     "file": "out/ir_v03/ff4_freelist_rename_N16.ir.json",
+     "ir_version": "0.3",
+     "module": "ff4_freelist_rename_N16",
+     "variant": "ff4_freelist",
+     "stateful": true,
+     "node_count": 312,
+     "state_reg_count": 7,
+     "wall_ms": 0.842,
+     "counts": {"error": 0, "warning": 0, "advisory": 0, "info": 0},
+     "clean_no_errors": true,
+     "synthesis_contract": {
+       "has_dp_op_fusible_cluster": false,
+       "has_dp_op_slicing_break": false,
+       "has_dp_op_csa_fragmentation": false,
+       "has_select_op_balancable": false,
+       "has_serial_compare_chain": false
+     },
+     "findings": [
+       {
+         "rule": "DP_OP_FUSIBLE_CLUSTER",
+         "severity": "info",
+         "file": "...",
+         "module": "...",
+         "variant": "...",
+         "node_id": "n10",
+         "message_en": "...",
+         "message_zh": "...",
+         "suggestion": "...",
+         "est_depth_fo4": null,
+         "est_delay_ns": null
+       }
+     ]
+   }
+   ```
+2. **批量 IR 门禁报告（`schema_version: "cake.ir_lint_batch.v1"`，`c2ir/ir_lint.py --json-out`）**：
+   顶层字段为 `schema_version`、`files_checked`、`wall_ms`、`counts`（`error`/`warning`/`advisory`/`info`）、`strict_opt`、`passed`、`gate_failures`、`files[]`（每项含 `file`、`ir_version`、`module`、`variant`、`stateful`、`node_count`、`finding_count`、`counts`、`rules`、`synthesis_contract`）与 `findings[]`。
+3. **单候选混合代理 + 综合契约统一反馈（`schema_version: "cake.hybrid_proxy.v1"`，`eval_ppa/hybrid_proxy.py --sv ... --json-out`）**：
+   顶层字段为 `schema_version`、`proxy_model`（`"Y2_DP_Hybrid_ZeroTune"`）、`candidate_id`、`top`、`sv`、`ir`、`liberty`、`target_delay_ps`、`ppa`、`rtlil_dp_op`、`ir_lint`（内嵌 `cake.ir_lint.v1` 或 `null`）与 `dse_feedback`（含 `primary_delay_metric`、`primary_delay_ps`、`primary_area_um2`、`dp_fusion_adjusted`、`lint_clean_no_errors`、`blocking_rules`、`advisory_or_info_rules`、`actionable_hints`）。
+4. **多候选排序报告（`schema_version: "cake.hybrid_proxy_ranking.v1"`，`eval_ppa/hybrid_proxy.py --rank-manifest ... --json-out`）**：
+   顶层字段为 `schema_version`、`proxy_model`、`candidate_count`、`top1_candidate`、`raw_top1_candidate`、`rank_inversion_corrected` 与 `ranked_candidates[]`（每项包含单候选完整字段并附加 `rank` 与 `raw_rank`）。各指标定义详见 [docs/ppa_methodology.md](ppa_methodology.md)。
 
 ---
 
