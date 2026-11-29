@@ -19,12 +19,80 @@
 
 ### 工程与算法设计结论
 
-1. **不要把排序反转归咎于“缺少真实 `.lib`”**：即便给开源 `Yosys + ABC` 接入包含上千个真实 12 nm 9T 组合单元的 NLDM `.lib` 与调优脚本（`dch; map -D; upsize; dnsize` / `&nf -D`），只要工具缺少代数级 `DP_OP` / CSA 重构能力，算术候选之间的时序（$\tau_b \approx 0.67$）与面积（$\tau_b \approx 0.33$）排序反转依然存在。
-2. **用算法与 IR 层消除多余算术（`find_first4_tree`）是治本之道**：对于 `K ≤ 4` 路自由表/槽位分配问题，算术前缀和本身就是过度计算。v0.2 新增的 `c2ir/ir_lint.py` 通过 `ARITHMETIC_PREFIX_OVERHEAD` 规则在综合前即识别该反模式，并引导重写为 Lean 4 参数化认证的纯布尔 `find_first4_tree`——既在开源 `Yosys + ABC` 中大获全胜，又在商业 12 nm 综合中以 `0 DP_OP` 稳居帕累托前沿，且彻底免疫 `DP_OP` 排序反转。
+1. **不要把排序反转归咎于“缺少真实 `.lib`”**：即便给开源 `Yosys + ABC` 接入包含数百个真实 12 nm 9T 纯 RVT 组合单元的 NLDM `.lib` 与最小延迟映射脚本（`dch; map -D` / `&nf -D`），只要工具缺少代数级 `DP_OP` / CSA 重构或 `SELECT_OP` 选择器平衡能力，同一模块族内的算术与优先级候选排序反转依然存在。多模块族盲测清晰划分出三类结构区间：
+   - **纯多位比较/控制逻辑（`DP_OP = 0`）**：调优后的开源门级映射与商业综合时序排序高度一致；多位数值比较串行链（`SERIAL_COMPARE_CHAIN`）商业工具同样无法自动平衡，必须在 IR 层改写为平衡归约树。
+   - **CAM + 扁平 1-bit 优先转发（`DP_OP = 0`，`SELECT_OP` 选择器平衡）**：商业综合器可将扁平 1-bit 优先扫描折叠为平衡 AOI/OAI 树（对应 `SELECT_OP_BALANCABLE` 提示），而开源映射按线性链建模可能低估其商业速度。
+   - **算术/数据通路归约（`DP_OP = 1`）**：商业综合器将连续无截断的字级加减（`DP_OP_FUSIBLE_CLUSTER`）融合为单个全局 `DP_OP` 风格 CSA/Wallace 压缩树，而手写门级 XOR/AND/FA 压缩树（`DP_OP_CSA_FRAGMENTATION`）会遮蔽 `DP_OP` 提取导致真实时序与面积双劣化，却被开源门级映射误判为最快——引发完全排序反转。
+2. **用算法与 IR 层消除多余算术（`find_first4_tree`）或借助零调参混合代理纠正排序反转**：对于 `K ≤ 4` 路自由表/槽位分配问题，`c2ir/ir_lint.py` 通过 `ARITHMETIC_PREFIX_OVERHEAD` 引导重写为纯布尔 `find_first4_tree`（`0 DP_OP`），彻底免疫排序反转；而对于本质上需要算术加法规约的数据通路模块，则采用下节所述的零调参混合代理 `Y2_DP_Hybrid_ZeroTune`（`eval_ppa/hybrid_proxy.py`）与综合契约 Linter 联合排序。
 
 ---
 
-## 2. STA 报告严谨性准则（绝对禁止的四类误报）
+## 2. 零调参混合代理 `Y2_DP_Hybrid_ZeroTune`（`eval_ppa/hybrid_proxy.py`）
+
+为在不引入任何拟合超参数、不依赖任何专有工艺库的前提下修复算术数据通路上的开源排序反转，本仓库提供 100% 本地可复现的零调参混合代理 **`eval_ppa/hybrid_proxy.py`**，将开源标准单元门级映射延迟与字级 RTLIL `DP_OP` 融合分析结合，并同屏输出 `<50 ms` 综合契约静态诊断（模型无关的 CAKE JSON 反馈接口）。
+
+### 2.1 `dp_csa_ratio` 数据通路融合修正公式（零拟合参数）
+
+给定候选模块的可综合 SystemVerilog（`--sv`，可选 `--extra-sv`、`--top`），`eval_ppa/hybrid_proxy.py` 执行三步确定性分析（兼容 Ubuntu 24.04 `Yosys 0.33` 与 `0.53+`，自动通过环境变量 `YOSYS` / `YOSYS_ABC` 或 `PATH` 发现工具，使用 `flatten; delete t:$scopeinfo` 避免 0.42+ 专用选项）：
+
+1. **开源标准单元门级映射（`run_yosys_gate_map`）**：
+   使用指定标准单元 NLDM Liberty 库（默认 `eval_ppa/cmos4_12nm_proxy.lib`，亦可通过 `--lib` 替换为任意本地自定义 `.lib` 库）运行 Yosys + ABC 最小延迟映射流程（`dch; map -D <target_delay_ps>; topo; buffer; upsize -D <target_delay_ps>; dnsize -D <target_delay_ps>; stime`，默认 `--target-delay-ps 1`），提取 `raw_comb_delay_ps`、`abc_comb_area_um2`、`chip_area_um2` 与 `total_cells`。
+2. **字级 RTLIL 连续加减簇识别与 `dp_csa_ratio` 估算（`analyze_rtlil_dp_op`）**：
+   - 将候选模块展开为扁平字级 RTLIL DAG（`proc; flatten; delete t:$scopeinfo; opt_expr; opt_clean; opt_muxtree; opt_clean; write_json`，触发器作为静态时序切分点分别计入 `num_ff_cells` 与 `num_comb_cells`），按冻结的教科书级 FO4 比例权重计算未融合关键路径 `ir_unfused_delay`。
+   - 在组合 `$add` / `$sub` 子图上提取最大可融合连续簇：当加法器 $u$ 的完整输出位向量无中间位切片地直接馈入加法器 $v$ 的 `A` 或 `B` 输入端，且 $u$ 无非加法器/主输出扇出或与 $v$ 等宽时，建立融合边 $(u, v)$。
+   - 对每个包含 `num_add_cells >= 2` 且外部叶子加数 $K = \text{leaf\_addends} \ge 3$（最大位宽 $W = \text{max\_width}$）的连通簇，按标准 3:2 CSA/Wallace 压缩树级数与终级进位传播加法器（CPA）估算融合后延迟：
+     $$\text{csa\_stages}(K) = \left\lceil \frac{\ln K}{\ln 1.5} \right\rceil, \qquad \text{fused\_delay} = 2.5 \cdot \text{csa\_stages}(K) + \left(2.0 + \left\lceil \log_2(\max(W, 2)) \right\rceil\right)$$
+   - 将每个可融合簇折叠为 `fused_delay` 后重算全图关键路径 `ir_dp_fused_delay`，定义数据通路融合折减系数与零调参混合代理得分（`compute_y2_dp_hybrid`）：
+     $$\text{dp\_csa\_ratio} = \frac{\text{ir\_dp\_fused\_delay}}{\text{ir\_unfused\_delay}}, \qquad \text{y2\_dp\_hybrid\_delay\_ps} = \mathrm{round}\!\left(\text{raw\_comb\_delay\_ps} \times \min(1.0,\ \text{dp\_csa\_ratio}),\ 2\right)$$
+3. **融合 `<50 ms` IR 综合契约反馈**：
+   若同时提供 `--ir <file.ir.json>`，自动调用 `c2ir/ir_lint.py::lint_ir_report` 并将 `cake.ir_lint.v1` 诊断内嵌至 `ir_lint` 与 `dse_feedback`（包含 `blocking_rules`、`advisory_or_info_rules` 与 `actionable_hints`）。
+
+### 2.2 为什么它能纠正算术排序反转（以及诚实边界）
+
+- **修正串行字级累加 vs 手工门级 CSA 的排序反转**：在连续字级累加设计上，`ir_unfused_delay` 随项数 $N$ 线性增长而 `ir_dp_fused_delay` 随 $\log_{1.5}(N)$ 对数压缩，得到 `dp_csa_ratio < 1.0`，自动将可融合字级归约提权至手写门级 XOR/AND/FA 压缩树之前（后者因为显式门级拆解遮蔽了字级 `$add` 簇，其 `dp_csa_ratio = 1.0`，同时被 `DP_OP_CSA_FRAGMENTATION` 报错拦截）。
+- **对非算术控制逻辑零扰动**：不含可融合加减簇的纯控制/比较/转发模块自然保持 `dp_csa_ratio = 1.0`，`y2_dp_hybrid_delay_ps == raw_comb_delay_ps`。
+- **诚实边界说明**：零调参公式在平衡显式字级加法树上可能出现 `dp_csa_ratio >= 1.0`（截断为 `1.0`），且不对 `SELECT_OP` 类优先选择器平衡施加硬编码经验系数；因此 `eval_ppa/hybrid_proxy.py` 在输出 `Y2_DP_Hybrid_ZeroTune` 数值的同时，始终并行附带 `c2ir/ir_lint.py` 的综合契约诊断（`DP_OP_FUSIBLE_CLUSTER`、`DP_OP_SLICING_BREAK`、`DP_OP_CSA_FRAGMENTATION`、`SELECT_OP_BALANCABLE`、`SERIAL_COMPARE_CHAIN`），让下游 DSE 或工程师在保留筛选池时同时看到定量分数与定性综合契约提示。
+
+### 2.3 本地运行方式（默认开源代理库、自定义 `--lib` 与批量排序）
+
+```bash
+# 1. 使用内置开源 12 nm 代理库（eval_ppa/cmos4_12nm_proxy.lib）评估单候选并输出 cake.hybrid_proxy.v1 JSON
+python3 eval_ppa/hybrid_proxy.py \
+  --sv out/sv/freelist_alloc4_N64_ff4.sv \
+  --top freelist_alloc4_N64_ff4 \
+  --ir out/ir/freelist_alloc4_N64_ff4.ir.json \
+  --json-out out/hybrid_proxy_feedback.json
+
+# 2. 替换为任意本地自定义标准单元 NLDM .lib（仓库外路径，切勿提交专有库至 git），支持 --extra-sv / --target-delay-ps / --candidate-id
+python3 eval_ppa/hybrid_proxy.py \
+  --sv candidate.sv \
+  --extra-sv helper.sv \
+  --top candidate_top \
+  --lib /path/to/custom_stdcell.lib \
+  --target-delay-ps 1 \
+  --candidate-id cand_word_add \
+  --json-out out/hybrid_proxy_feedback.json
+
+# 3. 批量排序多个候选（manifest 为 [{id, sv, top, ir?}, ...] 或 {"candidates": [...]}）并输出 cake.hybrid_proxy_ranking.v1 JSON
+python3 eval_ppa/hybrid_proxy.py \
+  --rank-manifest candidates.json \
+  --lib eval_ppa/cmos4_12nm_proxy.lib \
+  --json-out out/hybrid_proxy_ranking.json
+```
+
+亦可在 Python DSE 脚本中直接导入 `eval_ppa/hybrid_proxy.py` 提供的 `evaluate_candidate(...)`、`rank_candidates(...)`、`analyze_rtlil_dp_op(...)`、`run_yosys_gate_map(...)` 与 `compute_y2_dp_hybrid(...)`。
+
+- **单候选 JSON 契约（`schema_version: "cake.hybrid_proxy.v1"`、`proxy_model: "Y2_DP_Hybrid_ZeroTune"`）**：
+  - `ppa`：`raw_comb_delay_ps`、`dp_csa_ratio`、`y2_dp_hybrid_delay_ps`、`abc_comb_area_um2`、`chip_area_um2`、`total_cells`、`yosys_map_wall_s`、`rtlil_diag_wall_s`、`total_wall_s`；
+  - `rtlil_dp_op`：`top`、`num_rtlil_cells`、`num_comb_cells`、`num_ff_cells`、`num_add_cells`、`max_add_chain_depth`、`num_fusible_csa_clusters`、`fusible_csa_clusters`、`ir_unfused_delay`、`ir_dp_fused_delay`、`dp_csa_ratio`、`ir_area_proxy`；
+  - `ir_lint`：内嵌 `cake.ir_lint.v1` 或 `null`；
+  - `dse_feedback`：`primary_delay_metric`（`"y2_dp_hybrid_delay_ps"`）、`primary_delay_ps`、`primary_area_um2`、`dp_fusion_adjusted`、`lint_clean_no_errors`、`blocking_rules`、`advisory_or_info_rules`、`actionable_hints`。
+- **多候选排序 JSON 契约（`schema_version: "cake.hybrid_proxy_ranking.v1"`）**：
+  包含 `candidate_count`、`top1_candidate`、`raw_top1_candidate`、`rank_inversion_corrected` 及 `ranked_candidates[]`（每项保留完整单候选字段并附带 `rank` 与 `raw_rank`）。
+
+---
+
+## 3. STA 报告严谨性准则（绝对禁止的四类误报）
 
 面向高频处理器控制面评估（如 2 GHz / `500 ps` 目标），所有 PPA 报告必须遵守以下四条硬性纪律：
 
@@ -53,10 +121,10 @@
 
 ---
 
-## 3. 本仓库的三层 PPA 评估阶梯（v0.2）
+## 4. 本仓库的三层 PPA 评估阶梯
 
 | 层级 | 工具与入口 | 单轮耗时 | 核心用途 | 已知边界 |
 |---|---|---:|---|---|
-| **Layer 0：静态结构诊断** | `make lint-ir` (`c2ir/ir_lint.py`) | **`< 50 ms`** | 在综合前直接拦截 6 类已知高频/面积反模式（串行链、冗余算术前缀、宽桶形移位器、独热串行 `if`、宽结构体 RMW） | 仅捕获结构级反模式，不输出物理单元面积 |
-| **Layer 1：开源 12 nm 代理 STA** | `make ppa` (`eval_ppa/run_yosys_ppa.py`) | **`~15 s`** | 100% 开源可复现的 CI 门禁与快速粗筛；对比 `naive`、`prefix_sum_tree` 与 `find_first4_tree` 延迟/面积/逻辑深度 | 无法复现商业 `DP_OP` CSA 重构，不可用于裁决算术方案间的细微排序 |
-| **Layer 2：本地商业 12 nm 签核** *(仓库外可选)* | 协作者本地 `results/`（严格 `.gitignore`） | 数十分钟至数小时 | 采用多点周期扫描 $T_{\min}^*$（`WNS >= 0 && 0 DRC`）与噪声底 $\delta = 10\text{ ps}$ 做最终物理签核 | 严禁将任何商业工艺库、专有单元名或综合二进制库提交至公开仓库 |
+| **Layer 0：静态结构与综合契约诊断** | `make lint-ir` / `make seq-lint` (`c2ir/ir_lint.py`) | **`< 50 ms`** | 统一覆盖 v0.1/v0.2 `nodes` 与 v0.3 `comb_nodes`，综合前拦截 6 类结构反模式 + 5 类综合契约结构（`DP_OP` 融合/截断/CSA 碎片化、`SELECT_OP` 平衡、串行多位比较链），输出模型无关 CAKE JSON | 静态结构诊断，不输出物理标准单元面积 |
+| **Layer 1：开源代理 STA 与零调参混合代理** | `make ppa` (`eval_ppa/run_yosys_ppa.py`) & `eval_ppa/hybrid_proxy.py` | **秒级–十余秒** | 100% 开源可复现的 CI 门禁与本地 DSE 粗筛；`hybrid_proxy.py` 在 `cmos4_12nm_proxy.lib`（或自定义 `--lib`）上以 `dp_csa_ratio` 修正算术排序反转，并输出统一 CAKE JSON 反馈 | 零调参公式不建模商业工具专有布线与多 Vt 细节，平衡显式加法树与 `SELECT_OP` 平衡结合 Linter 诊断联合判别 |
+| **Layer 2：本地商业 12 nm 签核** *(仓库外可选)* | 协作者本地 `results/`（严格 `.gitignore`） | 数十分钟至数小时 | 采用多点周期扫描 $T_{\min}^*$（`WNS >= 0 && 0 DRC`）与量化噪声底 $\delta$ 做最终物理签核 | 严禁将任何商业工艺库、专有单元名或综合二进制库提交至公开仓库 |

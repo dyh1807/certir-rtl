@@ -5,6 +5,32 @@
 
 ---
 
+## [Unreleased]
+
+### 新增（Added）
+
+1. **统一 v0.1 / v0.2 / v0.3 综合契约感知 IR Linter（`c2ir/ir_lint.py`、`docs/ir_spec.md`）**
+   - 统一支持组合 Hardware IR v0.1/v0.2（`nodes`）与有状态 Hardware IR v0.3（`comb_nodes`），复用 `ir_core` 的 `validate_seq_ir` / `get_comb_nodes` / `is_stateful_ir`；在严重度排序中引入 `info`（rank 0），使综合契约提示在不阻断 `--strict-opt` 门禁的前提下完整呈现。
+   - 在原有 6 条结构反模式规则基础上新增 5 条综合契约规则（共 11 条，`<50 ms`）：
+     - `DP_OP_FUSIBLE_CLUSTER`（`info`）：识别无中间位切片打断的连续字级加减簇（可触发商业 datapath `DP_OP` 融合，提醒避免被原始开源映射延迟误淘汰）；
+     - `DP_OP_SLICING_BREAK`（`error`）：拦截加法器之间的中间位切片截断（防止打碎全局 CSA 融合）；
+     - `DP_OP_CSA_FRAGMENTATION`（`error`）：拦截显式门级 FA/HA 或密集 1-bit `bit_xor`+`bit_and` 手工 CSA 树（防止遮蔽商业 `DP_OP` 提取并诱发开源排序反转）；
+     - `SELECT_OP_BALANCABLE`（`info`）：标注商业工具可自动平衡的扁平 1-bit 优先扫描（防止开源线性模型低估其速度）；
+     - `SERIAL_COMPARE_CHAIN`（`error`）：拦截深度 `≥8` 的线性多位比较-多路选择级联链（商业综合器无法自动平衡，须重写为平衡归约树）。
+   - 提供模型无关的 CAKE JSON 诊断格式（`cake.ir_lint.v1` / `cake.ir_lint_batch.v1`，支持 `--json-out` 与 `lint_ir_report`），便于自动化 DSE 与 Agent-in-the-Loop 闭环直接消费。
+2. **零调参混合 PPA 代理 `Y2_DP_Hybrid_ZeroTune`（`eval_ppa/hybrid_proxy.py`、`docs/ppa_methodology.md`）**
+   - 新增 100% 本地可复现、零拟合参数的混合代理，结合开源标准单元门级映射延迟（默认 `eval_ppa/cmos4_12nm_proxy.lib`，支持任意自定义 `--lib` 与 `--target-delay-ps`）与字级 RTLIL `dp_csa_ratio` 数据通路融合折减系数，修复算术 datapath 上的开源排序反转；兼容 Ubuntu 24.04 `Yosys 0.33` 与 `0.53+`，自动经环境变量 `YOSYS` / `YOSYS_ABC` 或 `PATH` 发现工具。
+   - 合并 `<50 ms` `ir_lint` 综合契约诊断与混合代理指标为统一 CAKE JSON 反馈接口（`cake.hybrid_proxy.v1` / `cake.hybrid_proxy_ranking.v1`），并提供 Python API（`evaluate_candidate`、`rank_candidates`、`analyze_rtlil_dp_op`、`run_yosys_gate_map`、`compute_y2_dp_hybrid`）与单候选/批量排序 CLI（`--sv` / `--rank-manifest`）。
+3. **综合契约与混合代理单元/集成测试套件（`tests/test_synth_contract.py`）**
+   - 覆盖 v0.3 有状态 `comb_nodes` lint（含 `ir_core.seq_models` 真实模型）、全部 5 条新增综合契约规则正反向夹具测试，以及基于 `cmos4_12nm_proxy.lib` 的 `Y2_DP_Hybrid_ZeroTune` 算术排序反转修正端到端测试。
+
+### 改进（Changed）
+
+- **CI 与 Harness 门禁自动覆盖 v0.3 IR Linting（`Makefile` & `.github/workflows/ci.yml`）**：新增 `make seq-lint` 门禁（对 `out/ir_v03` 执行 `--strict-opt` 综合契约与反模式检查并输出 `out/ir_v03_lint_summary.json`）并接入 `make check`（共 12 道门禁）与 GitHub Actions CI（Gate 7 `make seq-ir seq-lint seq-tv`），零显著耗时增加且保持 `make clean` 彻底清理。
+- **同步更新 Pillar 1 + Pillar 2 文档**：更新 `docs/ir_spec.md`、`docs/ppa_methodology.md` 与 `README.md`，统一说明综合契约感知静态检查、`Y2_DP_Hybrid_ZeroTune` 代理、CAKE JSON 反馈接口与有状态 IR v0.3 双层机械形式化验证架构。
+
+---
+
 ## [v0.3.0] — 有状态 Hardware IR v0.3、机械 Lean 4 导出与单步外翻触发器 SV 翻译验证
 
 ### 新增（Added）
